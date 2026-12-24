@@ -149,7 +149,10 @@ class LocalController extends Controller
         $sshCommandPlusDump = "$sshString '$dumpCommand'";
         $pipeIntoLocal = $sshCommandPlusDump . " | mysql $localSkipSsl -h $localHost --port $localPort -u $localUser $localPasswordPrompt $localDatabase";
 
-        $resp = $this->runCommand($pipeIntoLocal);
+        if (!$this->runCommand($this->withPipefail($pipeIntoLocal))) {
+            $this->stderr("Database pull failed." . PHP_EOL, Console::FG_RED);
+            return ExitCode::UNSPECIFIED_ERROR;
+        }
 
         $this->stdout("Database pull complete." . PHP_EOL, Console::FG_GREEN);
 
@@ -210,7 +213,10 @@ class LocalController extends Controller
         $sshCommandPlusImport = "$sshString '$importCommand'";
         $dumpCommand = "mysqldump $localSkipSsl --no-tablespaces --add-drop-table --quick --single-transaction -h $localHost --port $localPort -u $localUser $localPasswordPrompt $localDatabase ";
         $fullCommand = "$dumpCommand | $sshCommandPlusImport";
-        $this->runCommand($fullCommand);
+        if (!$this->runCommand($this->withPipefail($fullCommand))) {
+            $this->stderr("Database push failed." . PHP_EOL, Console::FG_RED);
+            return ExitCode::UNSPECIFIED_ERROR;
+        }
 
         //Close external database access on Servd
         $this->stdout("Database push complete." . PHP_EOL, Console::FG_GREEN);
@@ -624,6 +630,21 @@ class LocalController extends Controller
         $this->stdout('Starting local database backup' . PHP_EOL, Console::FG_GREEN);
         $path = Craft::$app->getDb()->backup();
         $this->stdout("Local database backed up to $path" . PHP_EOL);
+    }
+
+    /**
+     * A pipeline's exit status is its last command's, so `ssh … | mysql …` succeeds
+     * whenever mysql does, even when ssh failed and nothing was transferred. pipefail
+     * makes a failure anywhere in the pipe fail the command. It is tested in a subshell
+     * first because a shell without it would exit on `set -o pipefail`.
+     */
+    private function withPipefail(string $command): string
+    {
+        if (stripos(PHP_OS, 'WIN') === 0) {
+            return $command;
+        }
+
+        return '(set -o pipefail) 2>/dev/null && set -o pipefail; ' . $command;
     }
 
     private function runCommand($command)
