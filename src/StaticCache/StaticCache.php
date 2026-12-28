@@ -297,9 +297,11 @@ class StaticCache extends Component
             });
         }
 
-        // Every response is tagged with the environment, so purging it reaches pages without element tags too
+        // Every response is tagged with the environment, so purging it reaches pages without element tags too.
+        // The header is set once the response is prepared, as Craft renders a page's template then, after
+        // EVENT_BEFORE_SEND: tags set any earlier would miss every element the template loads
         if ($this->edgeEnabled) {
-            Event::on(Response::class, Response::EVENT_BEFORE_SEND, function () use ($trackTags) {
+            Event::on(Response::class, Response::EVENT_AFTER_PREPARE, function () use ($trackTags) {
                 $tags = Plugin::$plugin->get('tags');
                 EdgeCache::setCacheTagHeader(
                     $trackTags ? $tags->getAllTagsForCurrentRequest() : [],
