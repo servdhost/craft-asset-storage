@@ -1,0 +1,181 @@
+<?php
+
+namespace servd\AssetStorage\StaticCache;
+
+use Craft;
+use Exception;
+use GuzzleHttp\Client;
+use GuzzleHttp\Exception\GuzzleException;
+use servd\AssetStorage\Plugin;
+
+/**
+ * Servd's edge static caching: the Cache-Tag header Cloudflare indexes pages by, and the requests asking
+ * Servd to purge them. Servd adds the environment's tag prefix to purged tags itself.
+ */
+class EdgeCache
+{
+    const CLEAR_URL = 'https://app.servd.host/clear-edge-caches';
+
+    // Cloudflare ignores a Cache-Tag header over 16KB, and nginx can't read response headers over 16KB in all
+    const CACHE_TAG_MAX_BYTES = 8000;
+
+    const TAGS_PER_REQUEST = 500;
+    const URLS_PER_REQUEST = 100;
+
+    // Purges only the pages the environment has served, which all carry its tag prefix as a tag
+    const SCOPE_PAGES = 'pages';
+    // Purges everything served from the environment's hostnames, as well as its asset CDN
+    const SCOPE_ALL = 'all';
+
+    public static function isEnabled(): bool
+    {
+        return getenv('SERVD_EDGE_CACHING') === 'true';
+    }
+
+    public static function tagPrefix(): ?string
+    {
+        $prefix = getenv('SERVD_EDGE_CACHE_TAG_PREFIX');
+        if (!is_string($prefix) || !preg_match('/^[A-Za-z0-9]{1,64}$/', $prefix)) {
+            return null;
+        }
+        return $prefix;
+    }
+
+    /**
+     * Sets the Cache-Tag header for a page: the environment's prefix, then each tag under it. Tags in
+     * $droppable are left out if the header would otherwise be too long, and if it's still too long, the
+     * page isn't edge cached at all, as it couldn't be purged.
+     */
+    public static function setCacheTagHeader(array $tags, array $droppable = []): void
+    {
+        $headers = Craft::$app->getResponse()->getHeaders();
+        $prefix = static::tagPrefix();
+
+        if ($prefix === null) {
+            Craft::warning('SERVD_EDGE_CACHE_TAG_PREFIX is missing, so this page will not be edge cached', __METHOD__);
+            static::preventEdgeCaching();
+            return;
+        }
+
+        // Tags the project set itself are kept
+        $existing = $headers->get('Cache-Tag');
+        $existing = is_string($existing) && trim($existing) !== '' ? trim($existing) : null;
+
+        $value = static::cacheTagValue($existing, $prefix, $tags);
+        if (strlen($value) > static::CACHE_TAG_MAX_BYTES && !empty($droppable)) {
+            $droppable = array_flip($droppable);
+            $tags = array_filter($tags, function ($tag) use ($droppable) {
+                return !isset($droppable[$tag]);
+            });
+            $value = static::cacheTagValue($existing, $prefix, $tags);
+        }
+
+        if (strlen($value) > static::CACHE_TAG_MAX_BYTES) {
+            Craft::warning('This page has too many cache tags to be edge cached (' . strlen($value) . ' bytes)', __METHOD__);
+            $headers->remove('Cache-Tag');
+            static::preventEdgeCaching();
+            return;
+        }
+
+        $headers->set('Cache-Tag', $value);
+    }
+
+    /**
+     * Stops Cloudflare caching the current response, without changing what browsers or Servd's origin
+     * static cache do with it
+     */
+    public static function preventEdgeCaching(): void
+    {
+        Craft::$app->getResponse()->getHeaders()->set('Cloudflare-CDN-Cache-Control', 'no-store');
+    }
+
+    public static function purgeTags(array $tags): void
+    {
+        $tags = array_values(array_unique(array_filter(array_map('trim', $tags))));
+        foreach (array_chunk($tags, static::TAGS_PER_REQUEST) as $chunk) {
+            static::send(['tags' => implode(',', $chunk)]);
+        }
+    }
+
+    public static function purgeUrls(array $urls): void
+    {
+        $urls = static::normalizeUrls($urls);
+        foreach (array_chunk($urls, static::URLS_PER_REQUEST) as $chunk) {
+            static::send(['urls' => implode(',', $chunk)]);
+        }
+    }
+
+    public static function purgeEnvironment(string $scope = self::SCOPE_PAGES): void
+    {
+        static::send($scope === static::SCOPE_PAGES ? ['scope' => static::SCOPE_PAGES] : []);
+    }
+
+    private static function cacheTagValue(?string $existing, string $prefix, array $tags): string
+    {
+        $cacheTags = $existing === null ? [] : [$existing];
+        $cacheTags[] = $prefix;
+        foreach (array_unique($tags) as $tag) {
+            $cacheTags[] = $prefix . ':' . $tag;
+        }
+        return implode(',', $cacheTags);
+    }
+
+    /**
+     * Adds the other trailing slash version of each URL, as either may have been cached
+     */
+    private static function normalizeUrls(array $urls): array
+    {
+        $urls = array_values(array_filter($urls, function ($url) {
+            return is_string($url) && preg_match('#^https?://[^/]+#i', $url);
+        }));
+        foreach ($urls as $url) {
+            $urlParts = parse_url($url);
+            if (empty($urlParts['host']) || empty($urlParts['path']) || $urlParts['path'] == '/') {
+                continue;
+            }
+            $query = isset($urlParts['query']) ? '?' . $urlParts['query'] : '';
+            $base = $urlParts['scheme'] . '://' . $urlParts['host'] . (isset($urlParts['port']) ? ':' . $urlParts['port'] : '');
+            if (substr($urlParts['path'], -1) == '/') {
+                $urls[] = $base . substr($urlParts['path'], 0, -1) . $query;
+            } else {
+                $urls[] = $base . $urlParts['path'] . '/' . $query;
+            }
+        }
+        return array_values(array_unique($urls));
+    }
+
+    private static function send(array $payload): void
+    {
+        $settings = Plugin::$plugin->getSettings();
+
+        $environment = getenv('ENVIRONMENT');
+        if (empty($environment)) {
+            throw new Exception('No ENVIRONMENT environment variable detected');
+        }
+
+        $url = getenv('SERVD_CLEAR_EDGE_CACHES_URL') ?: static::CLEAR_URL;
+
+        try {
+            $client = new Client();
+            $response = $client->post($url, [
+                'json' => array_merge($payload, [
+                    'slug' => $settings->getProjectSlug(),
+                    'environment' => $environment,
+                    'key' => $settings->getSecurityKey(),
+                ]),
+                'connect_timeout' => 5,
+                'timeout' => 15,
+                'http_errors' => false,
+            ]);
+        } catch (GuzzleException $e) {
+            throw new Exception("Failed to contact Servd's edge cache clear endpoint: " . $e->getMessage());
+        }
+
+        $status = $response->getStatusCode();
+        $body = json_decode((string)$response->getBody(), true);
+        if ($status < 200 || $status >= 300 || !is_array($body) || ($body['status'] ?? null) !== 'success') {
+            $message = is_array($body) && !empty($body['message']) ? $body['message'] : 'HTTP ' . $status;
+            throw new Exception("Servd's edge cache clear endpoint refused the request: " . $message);
+        }
+    }
+}

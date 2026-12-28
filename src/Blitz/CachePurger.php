@@ -6,12 +6,11 @@ use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
 use putyourlightson\blitz\helpers\SiteUriHelper;
 use Craft;
-use servd\AssetStorage\StaticCache\Ledge;
 use craft\helpers\Queue;
+use servd\AssetStorage\StaticCache\EdgeCache;
 use servd\AssetStorage\StaticCache\Jobs\PurgeUrlsJob;
-use servd\AssetStorage\StaticCache\Jobs\PurgeEdgeCachesForEnvironmentJob;
-use servd\AssetStorage\StaticCache\Jobs\PurgeEdgeCachesForUrlsJob;
 use servd\AssetStorage\StaticCache\Jobs\PurgeEnvironmentJob;
+use servd\AssetStorage\StaticCache\Purge;
 use servd\AssetStorage\StaticCache\StaticCache;
 
 class CachePurger extends BaseCachePurger
@@ -44,14 +43,10 @@ class CachePurger extends BaseCachePurger
             call_user_func($setProgressHandler, $count, $total, $progressLabel);
         }
 
-        $urls = SiteUriHelper::getUrlsFromSiteUris($siteUris);
-
-        if ($this->isOriginCachingEnabled()) {
+        // Purges the origin static cache first, then the edge
+        if (Purge::anyEnabled()) {
+            $urls = SiteUriHelper::getUrlsFromSiteUris($siteUris);
             Queue::push(new PurgeUrlsJob(['urls' => $urls]), StaticCache::purgePriority());
-        }
-
-        if ($this->isEdgeCachingEnabled()) {
-            Queue::push(new PurgeEdgeCachesForUrlsJob(['urls' => $urls]), StaticCache::purgePriority());
         }
 
         $count = $total;
@@ -74,17 +69,15 @@ class CachePurger extends BaseCachePurger
             return;
         }
 
-        if (!$this->isOriginCachingEnabled() && !$this->isEdgeCachingEnabled()) {
+        if (!Purge::anyEnabled()) {
             return;
         }
 
-        if ($this->isOriginCachingEnabled()) {
-            Queue::push(new PurgeEnvironmentJob(), StaticCache::purgePriority());
-        }
-
-        if ($this->isEdgeCachingEnabled()) {
-            Queue::push(new PurgeEdgeCachesForEnvironmentJob(), StaticCache::purgePriority());
-        }
+        // Pages Blitz serves from its own cache carry no cache tags, so the edge is purged by hostname
+        Queue::push(new PurgeEnvironmentJob([
+            'origin' => true,
+            'edge' => EdgeCache::isEnabled() ? EdgeCache::SCOPE_ALL : null,
+        ]), StaticCache::purgePriority());
 
         if ($this->hasEventHandlers(self::EVENT_AFTER_PURGE_ALL_CACHE)) {
             $this->trigger(self::EVENT_AFTER_PURGE_ALL_CACHE, $event);
@@ -107,20 +100,5 @@ class CachePurger extends BaseCachePurger
         return Craft::$app->getView()->renderTemplate('servd-blitz/settings', [
             'purger' => $this,
         ]);
-    }
-
-    // Private Methods
-    // =========================================================================
-
-    private function isOriginCachingEnabled(): bool
-    {
-        return extension_loaded('redis')
-            && !empty(getenv('REDIS_STATIC_CACHE_DB'))
-            && getenv('SERVD_CACHE_ENABLED') === 'true';
-    }
-
-    private function isEdgeCachingEnabled(): bool
-    {
-        return getenv('SERVD_EDGE_CACHING') === 'true';
     }
 }

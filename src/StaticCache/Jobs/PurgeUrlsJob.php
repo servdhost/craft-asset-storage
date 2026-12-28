@@ -3,38 +3,21 @@
 namespace servd\AssetStorage\StaticCache\Jobs;
 
 use craft\queue\BaseJob;
-use Exception;
-use servd\AssetStorage\Plugin;
-use servd\AssetStorage\StaticCache\Ledge;
+use servd\AssetStorage\StaticCache\Purge;
 
 class PurgeUrlsJob extends BaseJob
 {
-    use Purger;
-
     public $urls;
 
     public function execute($queue): void
     {
-        $tagsService = Plugin::$plugin->get('tags');
-
-        $chunks = array_chunk($this->urls, 50);
-        $totalLength = sizeof($chunks);
-
-        foreach ($chunks as $i => $chunk) {
-            $this->setProgress($queue, $i / $totalLength);
-            try {
-                Ledge::purgeUrls($chunk);
-                foreach ($chunk as $url) {
-                    $tagsService->clearTagsForUrl($url);
-                }
-            } catch (Exception $e) {
-                throw new Exception("Failed to purge all urls: " . $e->getMessage());
-            }
-        }
+        Purge::urls($this->urls, function ($progress) use ($queue) {
+            $this->setProgress($queue, $progress);
+        });
     }
 
     protected function defaultDescription(): ?string
     {
-        return 'Purge Servd static origin cache for URLs';
+        return 'Purge Servd static caches for URLs';
     }
 }

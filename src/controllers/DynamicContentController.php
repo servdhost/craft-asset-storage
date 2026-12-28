@@ -7,6 +7,7 @@ use craft\web\Controller;
 use craft\web\Request;
 use craft\helpers\App;
 use servd\AssetStorage\Plugin;
+use servd\AssetStorage\StaticCache\EdgeCache;
 use yii\web\NotFoundHttpException;
 
 class DynamicContentController extends Controller
@@ -19,7 +20,7 @@ class DynamicContentController extends Controller
         $settings = Plugin::$plugin->getSettings();
         $isLocal = in_array(App::env('ENVIRONMENT') ?? App::env('CRAFT_ENVIRONMENT'), ['local', 'dev'], true);
 
-        if (!$isLocal && ((!App::env('SERVD_CACHE_ENABLED') && !$settings->forceEnableStaticCachingControllers) || $settings->disableDynamic)) {
+        if (!$isLocal && ((!App::env('SERVD_CACHE_ENABLED') && !EdgeCache::isEnabled() && !$settings->forceEnableStaticCachingControllers) || $settings->disableDynamic)) {
             throw new NotFoundHttpException();
         }
 
@@ -29,7 +30,7 @@ class DynamicContentController extends Controller
             return $this->asFailure('Not to be used with control panel requests');
         }
 
-        if (getenv('SERVD_EDGE_CACHING') === 'true') {
+        if (EdgeCache::isEnabled()) {
             Craft::$app->getResponse()->getHeaders()->set('Cache-Control', 'no-store, private');
         }
 

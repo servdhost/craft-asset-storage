@@ -3,23 +3,21 @@
 namespace servd\AssetStorage\StaticCache\Jobs;
 
 use craft\queue\BaseJob;
+use servd\AssetStorage\StaticCache\Purge;
+
 class PurgeTagsJob extends BaseJob
 {
-    use Purger;
-
     public $tags;
 
     public function execute($queue): void
     {
-        $numberOfTags = sizeof($this->tags);
-        for ($i = 0; $i < $numberOfTags; $i++) {
-            $this->setProgress($queue, $i / $numberOfTags);
-            $this->purgeUrlsForTag($this->tags[$i]);
-        }
+        Purge::tags($this->tags, function ($progress) use ($queue) {
+            $this->setProgress($queue, $progress);
+        });
     }
 
     protected function defaultDescription(): ?string
     {
-        return 'Purge Servd static origin cache for tags';
+        return 'Purge Servd static caches for tags';
     }
 }

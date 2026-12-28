@@ -2,44 +2,26 @@
 
 namespace servd\AssetStorage\StaticCache\Jobs;
 
-use Craft;
-use Exception;
-use Redis;
 use craft\queue\BaseJob;
+use servd\AssetStorage\StaticCache\Purge;
 
 class PurgeEnvironmentJob extends BaseJob
 {
-    use Purger;
+    // Whether to clear the origin static cache, if it's enabled
+    public $origin = true;
+    // Which edge caches to purge afterwards: EdgeCache::SCOPE_PAGES, EdgeCache::SCOPE_ALL or none
+    public $edge = null;
 
     public function execute($queue): void
     {
-        try {
-            $redisDb = intval(getenv('REDIS_STATIC_CACHE_DB'));
-            $redis = new Redis();
-
-            //Clear out content
-            $redis->connect(getenv('REDIS_HOST'), getenv('REDIS_PORT'), 5);
-            $redis->select($redisDb);
-            $redis->flushDb(true);
-            $redis->close();
-        } catch (Exception $e) {
-            Craft::error($e->getMessage(), __METHOD__);
-        }
-
-        try {
-            //Clear out metadata - ledge stores cached redirects here
-            $qlessHost = str_ireplace('-redis.', '-redis-qless.', getenv('REDIS_HOST'));
-            $redis->connect($qlessHost, getenv('REDIS_PORT'), 5);
-            $redis->select($redisDb);
-            $redis->flushDb(true);
-            $redis->close();
-        } catch (Exception $e) {
-            //Do nothing - this is expected most of the time
-        }
+        Purge::environment((bool)$this->origin, $this->edge);
     }
 
     protected function defaultDescription(): ?string
     {
-        return 'Purge Servd static origin cache';
+        if (!$this->origin) {
+            return 'Purge Servd edge static caches';
+        }
+        return $this->edge === null ? 'Purge Servd static origin cache' : 'Purge Servd static caches';
     }
 }
