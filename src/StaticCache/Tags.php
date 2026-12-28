@@ -28,6 +28,10 @@ class Tags extends Component
 
     public $tags = [];
 
+    // Tags that can be left off the edge cache's Cache-Tag header if it gets too long, as purging another
+    // of the page's tags always covers them
+    public $droppableTags = [];
+
     public function addTagForCurrentRequest($tag)
     {
         $this->tags[] = $tag;
@@ -36,6 +40,16 @@ class Tags extends Component
     public function getAllTagsForCurrentRequest()
     {
         return array_unique($this->tags);
+    }
+
+    public function addDroppableTagForCurrentRequest($tag)
+    {
+        $this->droppableTags[$tag] = true;
+    }
+
+    public function getDroppableTagsForCurrentRequest()
+    {
+        return array_keys($this->droppableTags);
     }
 
     public function associateCurrentRequestTagsWithUrl($url)

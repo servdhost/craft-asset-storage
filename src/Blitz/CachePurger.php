@@ -5,14 +5,13 @@ namespace servd\AssetStorage\Blitz;
 use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
 use putyourlightson\blitz\helpers\SiteUriHelper;
-use putyourlightson\blitz\models\SiteUriModel;
 use Craft;
-use craft\behaviors\EnvAttributeParserBehavior;
-use craft\events\RegisterTemplateRootsEvent;
-use craft\web\View;
-use servd\AssetStorage\Plugin;
-use servd\AssetStorage\StaticCache\Ledge;
-use yii\base\Event;
+use craft\helpers\Queue;
+use servd\AssetStorage\StaticCache\EdgeCache;
+use servd\AssetStorage\StaticCache\Jobs\PurgeUrlsJob;
+use servd\AssetStorage\StaticCache\Jobs\PurgeEnvironmentJob;
+use servd\AssetStorage\StaticCache\Purge;
+use servd\AssetStorage\StaticCache\StaticCache;
 
 class CachePurger extends BaseCachePurger
 {
@@ -44,8 +43,10 @@ class CachePurger extends BaseCachePurger
             call_user_func($setProgressHandler, $count, $total, $progressLabel);
         }
 
-        if($this->isRunningInServd() && $this->isStaticCachingEnabled()) {  
-            Ledge::purgeUrls(SiteUriHelper::getUrlsFromSiteUris($siteUris));
+        // Purges the origin static cache first, then the edge
+        if (Purge::anyEnabled()) {
+            $urls = SiteUriHelper::getUrlsFromSiteUris($siteUris);
+            Queue::push(new PurgeUrlsJob(['urls' => $urls]), StaticCache::purgePriority());
         }
 
         $count = $total;
@@ -68,11 +69,15 @@ class CachePurger extends BaseCachePurger
             return;
         }
 
-        if(!$this->isRunningInServd() || !$this->isStaticCachingEnabled()) {
+        if (!Purge::anyEnabled()) {
             return;
         }
 
-        Plugin::$plugin->staticCache->clearStaticCache();
+        // Pages Blitz serves from its own cache carry no cache tags, so the edge is purged by hostname
+        Queue::push(new PurgeEnvironmentJob([
+            'origin' => true,
+            'edge' => EdgeCache::isEnabled() ? EdgeCache::SCOPE_ALL : null,
+        ]), StaticCache::purgePriority());
 
         if ($this->hasEventHandlers(self::EVENT_AFTER_PURGE_ALL_CACHE)) {
             $this->trigger(self::EVENT_AFTER_PURGE_ALL_CACHE, $event);
@@ -95,18 +100,5 @@ class CachePurger extends BaseCachePurger
         return Craft::$app->getView()->renderTemplate('servd-blitz/settings', [
             'purger' => $this,
         ]);
-    }
-
-    // Private Methods
-    // =========================================================================
-
-    private function isRunningInServd()
-    {
-        return extension_loaded('redis') && !empty(\craft\helpers\App::env('REDIS_STATIC_CACHE_DB'));
-    }
-
-    private function isStaticCachingEnabled()
-    {
-        return \craft\helpers\App::env('SERVD_CACHE_ENABLED') === 'true' || \craft\helpers\App::env('SERVD_CACHE_ENABLED') === true;
     }
 }

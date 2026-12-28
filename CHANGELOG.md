@@ -1,5 +1,26 @@
 # Release Notes for Servd Assets and Helpers
 
+## 4.3.0 - Unreleased
+
+### Added
+
+- Added support for Servd's edge static caching, which caches pages at Cloudflare's edge. Pages are tagged so that Servd can purge them when their content changes, straight after Servd's origin static cache
+- Dynamic content includes and CSRF token injection now work when only edge static caching is enabled
+
+### Changed
+
+- The Clear Caches utility now lists "Servd Origin Static Cache", renamed from "Servd Static Cache", only when static caching is enabled
+- Clearing Servd's static caches from the Clear Caches utility now happens in a queue job, or straight away from the command line
+- Tag based purges now run as one queue job per change rather than one per tag
+- Saving a nested entry, such as a Matrix entry, now also purges pages tagged with the entries that own it
+- The Servd Blitz purger now purges Servd's edge caches as well as its origin static cache
+
+### Fixed
+
+- Fixed moving entries within a structure not purging Servd's static cache on Craft 5.9 and later
+- Fixed clearing Servd's edge caches appearing to succeed when Servd refused the request
+- Fixed the `SERVD_LOGGED_IN_STATUS` cookie being removed on every request from a guest, which stopped pages being cached
+
 ## 4.2.11 - 2026-11-16
 
 ### Fixed
