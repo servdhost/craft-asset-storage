@@ -19,8 +19,12 @@ class EdgeCache
     // Cloudflare ignores a Cache-Tag header over 16KB, and nginx can't read response headers over 16KB in all
     const CACHE_TAG_MAX_BYTES = 8000;
 
+    // How much one request asks Servd to purge. Servd refuses more than 1000 tags or 500 URLs, or a list of
+    // tags over 128KB or URLs over 256KB
     const TAGS_PER_REQUEST = 500;
     const URLS_PER_REQUEST = 100;
+    const TAGS_MAX_BYTES = 128000;
+    const URLS_MAX_BYTES = 256000;
 
     // Purges only the pages the environment has served, which all carry its tag prefix as a tag
     const SCOPE_PAGES = 'pages';
@@ -92,7 +96,7 @@ class EdgeCache
     public static function purgeTags(array $tags): void
     {
         $tags = array_values(array_unique(array_filter(array_map('trim', $tags))));
-        foreach (array_chunk($tags, static::TAGS_PER_REQUEST) as $chunk) {
+        foreach (static::chunk($tags, static::TAGS_PER_REQUEST, static::TAGS_MAX_BYTES) as $chunk) {
             static::send(['tags' => implode(',', $chunk)]);
         }
     }
@@ -100,9 +104,40 @@ class EdgeCache
     public static function purgeUrls(array $urls): void
     {
         $urls = static::normalizeUrls($urls);
-        foreach (array_chunk($urls, static::URLS_PER_REQUEST) as $chunk) {
+        foreach (static::chunk($urls, static::URLS_PER_REQUEST, static::URLS_MAX_BYTES) as $chunk) {
             static::send(['urls' => implode(',', $chunk)]);
         }
+    }
+
+    /**
+     * Splits values into lists of at most $maxCount whose comma separated length is at most $maxBytes. A value
+     * too long to fit in any is left out, as Servd would refuse it
+     */
+    public static function chunk(array $values, int $maxCount, int $maxBytes): array
+    {
+        $chunks = [];
+        $chunk = [];
+        $bytes = 0;
+        foreach ($values as $value) {
+            $length = strlen($value);
+            if ($length > $maxBytes) {
+                Craft::warning('Not asking Servd to purge a value of ' . $length . ' bytes, as it would be refused', __METHOD__);
+                continue;
+            }
+            $lengthWithComma = empty($chunk) ? $length : $length + 1;
+            if (count($chunk) >= $maxCount || $bytes + $lengthWithComma > $maxBytes) {
+                $chunks[] = $chunk;
+                $chunk = [];
+                $bytes = 0;
+                $lengthWithComma = $length;
+            }
+            $chunk[] = $value;
+            $bytes += $lengthWithComma;
+        }
+        if (!empty($chunk)) {
+            $chunks[] = $chunk;
+        }
+        return $chunks;
     }
 
     public static function purgeEnvironment(string $scope = self::SCOPE_PAGES): void
