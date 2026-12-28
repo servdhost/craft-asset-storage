@@ -16,7 +16,7 @@ class Settings extends Model
 
     public $injectCors = false;
     public $clearCachesOnSave = 'always';
-    public $cacheClearMode = 'full';
+    public $cacheClearMode = 'tags';
     public $assetsEnvironmentOverwrite = ''; // Deprecated
     public $assetsEnvironment = '';
     public $projectSlug = '';
@@ -34,6 +34,7 @@ class Settings extends Model
     public $imageAutoConversion = 'webp';
     public $transformSvgs = 'no';
     public $clearCdnCacheWhenAssetChanges = true;
+    public $staticCachePurgeMode = 'invalidate';
 
     public function checkForType()
     {
