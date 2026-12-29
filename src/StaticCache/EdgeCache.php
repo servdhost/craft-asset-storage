@@ -16,8 +16,10 @@ class EdgeCache
 {
     const CLEAR_URL = 'https://app.servd.host/clear-edge-caches';
 
-    // Cloudflare ignores a Cache-Tag header over 16KB, and nginx can't read response headers over 16KB in all
-    const CACHE_TAG_MAX_BYTES = 8000;
+    // Servd's ingress reads all of a response's headers into an 8KB buffer, and answers with a 502 if they don't
+    // fit, so the Cache-Tag header is kept to about half of that to leave room for the others. Cloudflare's own
+    // limit is 16KB
+    const CACHE_TAG_MAX_BYTES = 4000;
 
     // How much one request asks Servd to purge. Servd refuses more than 1000 tags or 500 URLs, or a list of
     // tags over 128KB or URLs over 256KB
