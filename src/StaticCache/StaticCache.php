@@ -4,8 +4,6 @@ namespace servd\AssetStorage\StaticCache;
 
 use Craft;
 use craft\base\Component;
-use Exception;
-use Redis;
 use servd\AssetStorage\Plugin;
 use yii\base\Event;
 use craft\base\Element;
@@ -21,23 +19,29 @@ use craft\events\SectionEvent;
 use craft\events\TemplateEvent;
 use craft\helpers\ElementHelper;
 use craft\helpers\UrlHelper;
+use craft\helpers\Queue;
 use craft\services\Elements;
 use craft\services\Sections;
 use craft\services\Structures;
 use craft\utilities\ClearCaches;
 use craft\web\Application;
 use craft\web\View;
-use servd\AssetStorage\StaticCache\Jobs\PurgeTagJob;
+use craft\queue\BaseJob;
+use servd\AssetStorage\StaticCache\Jobs\PurgeTagsJob;
+use servd\AssetStorage\StaticCache\Jobs\PurgeEnvironmentJob;
 use servd\AssetStorage\StaticCache\Twig\Extension;
 use yii\base\InvalidConfigException;
+use yii\web\Response;
 use yii\web\View as WebView;
-use GuzzleHttp\Client;
-use GuzzleHttp\Exception\GuzzleException;
+
 class StaticCache extends Component
 {
 
     public static $esiBlocks = [];
     public static $dynamicBlocksAdded = false;
+
+    private bool $originEnabled;
+    private bool $edgeEnabled;
 
     public static function purgePriority(): int
     {
@@ -50,21 +54,10 @@ class StaticCache extends Component
     {
         $this->registerTwigExtension();
 
-        // If we aren't running on Servd, this component does nothing
-        if (!extension_loaded('redis')) {
-            return;
-        }
+        $this->edgeEnabled = EdgeCache::isEnabled();
+        $this->originEnabled = Purge::originEnabled();
 
-        // If static caching is disabled, this component does nothing
-        if (getenv('SERVD_CACHE_ENABLED') !== 'true') {
-            return;
-        }
-
-        if (
-            empty(getenv('REDIS_STATIC_CACHE_DB'))
-            || empty(getenv('REDIS_HOST'))
-            || empty(getenv('REDIS_PORT'))
-        ) {
+        if (!$this->edgeEnabled && !$this->originEnabled) {
             return;
         }
 
@@ -184,6 +177,10 @@ class StaticCache extends Component
             if (!$headers->has('Surrogate-Control')) {
                 $headers->add('Surrogate-Control', 'content="ESI/1.0"');
             }
+            // The origin static cache fills ESI blocks in for each visitor, so the page can't be cached after it
+            if (EdgeCache::isEnabled()) {
+                EdgeCache::preventEdgeCaching();
+            }
             if (version_compare(Craft::$app->getVersion(), '3.5', '>=')) { //registerHtml only available in 3.5+
                 $view->registerHtml('<script id="SERVD_DYNAMIC_BLOCKS" type="application/json"><esi:include src="' . $esiUrl . '" /></script>');
             } else {
@@ -194,43 +191,49 @@ class StaticCache extends Component
 
     private function registerEventHandlers()
     {
-
         Event::on(
             ClearCaches::class,
             ClearCaches::EVENT_REGISTER_CACHE_OPTIONS,
             function (RegisterCacheOptionsEvent $event) {
-                $event->options[] = [
-                    'key' => 'servd-static-cache',
-                    'label' => Craft::t('servd-asset-storage', 'Servd Static Cache'),
-                    'action' => function () {
-                        $this->clearStaticCache();
-                    },
-                ];
+                if ($this->originEnabled) {
+                    $event->options[] = [
+                        'key' => 'servd-static-cache',
+                        'label' => Craft::t('servd-asset-storage', 'Servd Origin Static Cache'),
+                        'action' => function () {
+                            static::runOrQueue(new PurgeEnvironmentJob(['origin' => true, 'edge' => null]));
+                        },
+                    ];
+                }
 
+                // Everything served from the environment's hostnames, as well as its asset CDN
                 $event->options[] = [
                     'key' => 'servd-edge-caches',
                     'label' => Craft::t('servd-asset-storage', 'Servd Edge Caches'),
                     'action' => function () {
-                        $this->clearEdgeCaches();
+                        static::runOrQueue(new PurgeEnvironmentJob(['origin' => false, 'edge' => EdgeCache::SCOPE_ALL]));
                     },
                 ];
             }
         );
     }
 
+    /**
+     * Runs a purge straight away from the console (e.g. ./craft clear-caches/servd-static-cache, which Servd
+     * runs to clear the cache), or queues it otherwise
+     */
+    private static function runOrQueue(BaseJob $job): void
+    {
+        if (Craft::$app->getRequest()->getIsConsoleRequest()) {
+            $job->execute(Craft::$app->getQueue());
+            return;
+        }
+        Queue::push($job, static::purgePriority());
+    }
+
     private function registerFrontendEventHandlers()
     {
-
-
-        $settings = Plugin::$plugin->getSettings();
-
-        //Only track tags if we're using that feature
-        if ($settings->cacheClearMode !== 'tags') {
-            return ;
-        }
-
         if (\Craft::$app instanceof \craft\console\Application) {
-            return false;
+            return;
         }
 
         // HTTP request object
@@ -238,54 +241,83 @@ class StaticCache extends Component
 
         if (
             $request->getIsCpRequest() || $request->getIsLivePreview() ||
-            $request->getIsActionRequest() || !$request->getIsGet() ||
-            ($request->headers['x-servd-cache'] ?? '0') !== '1'
+            $request->getIsActionRequest() || !($request->getIsGet() || $request->getIsHead())
         ) {
-            return false;
+            return;
         }
 
-        Event::on(ElementQuery::class, ElementQuery::EVENT_AFTER_POPULATE_ELEMENT, function (PopulateElementEvent $event) {
+        // Only track tags if we're using that feature
+        $trackTags = Plugin::$plugin->getSettings()->cacheClearMode === 'tags';
+        $originRequest = $this->originEnabled && ($request->headers['x-servd-cache'] ?? '0') === '1';
 
-            if (in_array(get_class($event->element), Tags::IGNORE_TAGS_FROM_CLASSES)) {
-                return;
-            }
+        if ($trackTags && ($originRequest || $this->edgeEnabled)) {
+            Event::on(ElementQuery::class, ElementQuery::EVENT_AFTER_POPULATE_ELEMENT, function (PopulateElementEvent $event) {
 
-            $tags = Plugin::$plugin->get('tags');
+                if (in_array(get_class($event->element), Tags::IGNORE_TAGS_FROM_CLASSES)) {
+                    return;
+                }
 
-            if ($event->element instanceof \craft\elements\GlobalSet) {
-                $tags->addTagForCurrentRequest(Tags::GLOBAL_SET_PREFIX . $event->element->handle);
-            }
+                $tags = Plugin::$plugin->get('tags');
 
-            $elementTags = $this->getTagsFromElementPopulateEvent($event);
-            foreach ($elementTags as $tag) {
-                $tags->addTagForCurrentRequest($tag);
-            }
-        });
+                if ($event->element instanceof \craft\elements\GlobalSet) {
+                    $tags->addTagForCurrentRequest(Tags::GLOBAL_SET_PREFIX . $event->element->handle);
+                }
 
-        Event::on(View::class, View::EVENT_AFTER_RENDER_PAGE_TEMPLATE, function (TemplateEvent $event) {
+                $elementTags = $this->getTagsFromElementPopulateEvent($event);
+                foreach ($elementTags as $tag) {
+                    $tags->addTagForCurrentRequest($tag);
+                }
 
-            // Only store tags for pages which return a 200 response
-            $response = \Craft::$app->getResponse();
-            $responseCode = $response->statusCode;
-            if ($responseCode !== 200) {
-                return;
-            }
+                if ($this->isElementTagDroppable($event->row)) {
+                    $tags->addDroppableTagForCurrentRequest(Tags::ELEMENT_ID_PREFIX . $event->row['id']);
+                }
+            });
+        }
 
-            //Associate collected tags with the url
-            Craft::beginProfile('StaticCache::Event::View::EVENT_AFTER_RENDER_PAGE_TEMPLATE', __METHOD__);
+        if ($trackTags && $originRequest) {
+            Event::on(View::class, View::EVENT_AFTER_RENDER_PAGE_TEMPLATE, function (TemplateEvent $event) {
+                // Only store tags for pages which return a 200 response
+                if (\Craft::$app->getResponse()->statusCode !== 200) {
+                    return;
+                }
 
-            $request = \Craft::$app->getRequest();
-            $url = $request->getHostInfo() . $request->getUrl();
-            if (getenv('SERVD_CACHE_INCLUDE_GET') === 'false') {
-                $url = preg_replace('/\?.*/', '', $url);
-            }
-            $tags = Plugin::$plugin->get('tags')->associateCurrentRequestTagsWithUrl($url);
-            Craft::info(
-                'Associated the url: ' . $url . ' with tags: ' .  implode(', ', $tags),
-                __METHOD__
-            );
-            Craft::endProfile('StaticCache::Event::View::EVENT_AFTER_RENDER_PAGE_TEMPLATE', __METHOD__);
-        });
+                // Associate collected tags with the url
+                Craft::beginProfile('StaticCache::Event::View::EVENT_AFTER_RENDER_PAGE_TEMPLATE', __METHOD__);
+
+                $request = Craft::$app->getRequest();
+                $url = $request->getHostInfo() . $request->getUrl();
+                if (getenv('SERVD_CACHE_INCLUDE_GET') === 'false') {
+                    $url = preg_replace('/\?.*/', '', $url);
+                }
+
+                $tags = Plugin::$plugin->get('tags')->associateCurrentRequestTagsWithUrl($url);
+                Craft::info('Associated the url: ' . $url . ' with tags: ' . implode(', ', $tags), __METHOD__);
+
+                Craft::endProfile('StaticCache::Event::View::EVENT_AFTER_RENDER_PAGE_TEMPLATE', __METHOD__);
+            });
+        }
+
+        // Every response is tagged with the environment, so purging it reaches pages without element tags too.
+        // The header is set once the response is prepared, as Craft renders a page's template then, after
+        // EVENT_BEFORE_SEND: tags set any earlier would miss every element the template loads
+        if ($this->edgeEnabled) {
+            Event::on(Response::class, Response::EVENT_AFTER_PREPARE, function () use ($trackTags) {
+                $tags = Plugin::$plugin->get('tags');
+                EdgeCache::setCacheTagHeader(
+                    $trackTags ? $tags->getAllTagsForCurrentRequest() : [],
+                    $trackTags ? $tags->getDroppableTagsForCurrentRequest() : []
+                );
+            });
+        }
+    }
+
+    /**
+     * Whether an element's own tag can be left off a page's Cache-Tag header when it's too long: entries in a
+     * section, as saving one always purges its section's tag too
+     */
+    private function isElementTagDroppable($row): bool
+    {
+        return is_array($row) && !empty($row['id']) && !empty($row['sectionId']);
     }
 
     private function registerLoggedInHandlers()
@@ -293,27 +325,29 @@ class StaticCache extends Component
         Event::on(Application::class, Application::EVENT_INIT, function () {
             $user = Craft::$app->getUser();
             if ($user->isGuest || Plugin::$plugin->getSettings()->disableLoggedInCookie) {
-                Craft::$app->response->cookies->remove(new \yii\web\Cookie([
-                    'name' => 'SERVD_LOGGED_IN_STATUS',
-                    'domain' => Craft::$app->getConfig()->getGeneral()->defaultCookieDomain,
-                ]));
-            } else {
-                $cookieValue = $user->checkPermission('accessCp') ? '1' : '2';
-                $domain = Craft::$app->getConfig()->getGeneral()->defaultCookieDomain;
-                $expire = (int) time() + (3600 * 24 * 300);
-                if (PHP_VERSION_ID >= 70300) {
-                    setcookie('SERVD_LOGGED_IN_STATUS', $cookieValue, [
-                        'expires' => $expire,
-                        'path' => '/',
-                        'domain' => $domain,
-                        'samesite' => null,
-                        'secure' => true
-                    ]);
-                } else {
-                    setcookie('SERVD_LOGGED_IN_STATUS', $cookieValue, $expire, '/', $domain, false, false);
+                if (isset($_COOKIE['SERVD_LOGGED_IN_STATUS'])) {
+                    Craft::$app->response->cookies->remove(new \yii\web\Cookie([
+                        'name' => 'SERVD_LOGGED_IN_STATUS',
+                        'domain' => Craft::$app->getConfig()->getGeneral()->defaultCookieDomain,
+                    ]));
                 }
-                $_COOKIE['SERVD_LOGGED_IN_STATUS'] = $cookieValue;
+                return;
             }
+            $cookieValue = $user->checkPermission('accessCp') ? '1' : '2';
+            $domain = Craft::$app->getConfig()->getGeneral()->defaultCookieDomain;
+            $expire = (int) time() + (3600 * 24 * 300);
+            if (PHP_VERSION_ID >= 70300) {
+                setcookie('SERVD_LOGGED_IN_STATUS', $cookieValue, [
+                    'expires' => $expire,
+                    'path' => '/',
+                    'domain' => $domain,
+                    'samesite' => null,
+                    'secure' => true
+                ]);
+            } else {
+                setcookie('SERVD_LOGGED_IN_STATUS', $cookieValue, $expire, '/', $domain, false, false);
+            }
+            $_COOKIE['SERVD_LOGGED_IN_STATUS'] = $cookieValue;
         });
     }
 
@@ -323,7 +357,7 @@ class StaticCache extends Component
 
         $databaseRow = $event->row;
         if (!is_array($databaseRow)) {
-            return;
+            return [];
         }
 
         $props = [
@@ -384,7 +418,7 @@ class StaticCache extends Component
                 Element::STATUS_ENABLED == $element->getStatus()
                 || Entry::STATUS_LIVE == $element->getStatus()
             ) {
-                $this->clearStaticCache($event);
+                $this->queueEnvironmentPurge();
             }
             return;
         }
@@ -405,12 +439,8 @@ class StaticCache extends Component
             __METHOD__
         );
 
-        foreach ($updatedTags as $tag) {
-            \craft\helpers\Queue::push(new PurgeTagJob([
-                'description' => 'Purge static cache by tag',
-                'tag' => $tag
-            ]), static::purgePriority());
-        }
+        // Purges the origin static cache first, then the edge
+        Queue::push(new PurgeTagsJob(['tags' => array_values(array_unique($updatedTags))]), static::purgePriority());
     }
 
     private function getTagsFromElementUpdateEvent($event)
@@ -464,67 +494,28 @@ class StaticCache extends Component
         return $tags;
     }
 
-
-    public function clearStaticCache(Event $event = null)
+    public function clearStaticCache(?Event $event = null)
     {
-        //Clear the cache
-        $this->clearRedisBasedCache();
+        $this->queueEnvironmentPurge();
     }
 
-    private function clearRedisBasedCache()
-    {
-        try {
-            $redisDb = intval(getenv('REDIS_STATIC_CACHE_DB'));
-            $redis = new Redis();
-
-            //Clear out content
-            $redis->connect(getenv('REDIS_HOST'), getenv('REDIS_PORT'), 5);
-            $redis->select($redisDb);
-            $redis->flushDb(true);
-            $redis->close();
-        } catch (Exception $e) {
-            Craft::error($e->getMessage(), __METHOD__);
-        }
-
-        try {
-            //Clear out metadata - ledge stores cached redirects here
-            $qlessHost = str_ireplace('-redis.', '-redis-qless.', getenv('REDIS_HOST'));
-            $redis->connect($qlessHost, getenv('REDIS_PORT'), 5);
-            $redis->select($redisDb);
-            $redis->flushDb(true);
-            $redis->close();
-        } catch (Exception $e) {
-            //Do nothing - this is expected most of the time
-        }
-    }
-
+    /**
+     * Purges everything served from the environment's hostnames at the edge, as well as its asset CDN
+     */
     public function clearEdgeCaches()
     {
-        $settings = Plugin::$plugin->getSettings();
+        Purge::environment(false, EdgeCache::SCOPE_ALL);
+    }
 
-        $url = 'https://app.servd.host/clear-edge-caches';
-        if (!empty(getenv('SERVD_CLEAR_EDGE_CACHES_URL'))) {
-            $url = getenv('SERVD_CLEAR_EDGE_CACHES_URL');
-        }
-
-        if (!getenv('ENVIRONMENT')) {
-            throw new Exception("No ENVIRONMENT environment variable detected");
-        }
-
-        try {
-            $client = new Client();
-            $client->post($url, [
-                'json' => [
-                    'slug' => $settings->getProjectSlug(),
-                    'key' => $settings->getSecurityKey(),
-                    'environment' => getenv('ENVIRONMENT')
-                ]
-            ]);
-        } catch (GuzzleException $e) {
-            throw new Exception("Failed to contact Servd's edge cache clear endpoint: " . $e->getMessage());
-        }
-
-        Craft::info('Servd ' . getenv('ENVIRONMENT') . ' edge caches cleared.');
+    /**
+     * Clears the origin static cache, then the pages cached at the edge
+     */
+    private function queueEnvironmentPurge(): void
+    {
+        Queue::push(new PurgeEnvironmentJob([
+            'origin' => true,
+            'edge' => $this->edgeEnabled ? EdgeCache::SCOPE_PAGES : null,
+        ]), static::purgePriority());
     }
 
     private function hookCPSidebarTemplate()
