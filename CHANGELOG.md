@@ -1,6 +1,6 @@
 # Release Notes for Servd Assets and Helpers
 
-## 4.3.0 - Unreleased
+## 4.3.0 - 2026-12-29
 
 ### Added
 
