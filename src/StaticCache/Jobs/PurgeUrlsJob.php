@@ -2,40 +2,22 @@
 
 namespace servd\AssetStorage\StaticCache\Jobs;
 
-use Craft;
 use craft\queue\BaseJob;
-use Exception;
-use GuzzleHttp\Client;
-use servd\AssetStorage\Plugin;
-use servd\AssetStorage\StaticCache\Ledge;
+use servd\AssetStorage\StaticCache\Purge;
 
 class PurgeUrlsJob extends BaseJob
 {
     public $urls;
-    public $triggers;
 
     public function execute($queue): void
     {
-        $tags = Plugin::$plugin->get('tags');
-
-        $chunks = array_chunk($this->urls, 50);
-        $totalLength = sizeof($chunks);
-
-        foreach ($chunks as $i => $chunk) {
-            $this->setProgress($queue, $i / $totalLength);
-            try {
-                Ledge::purgeUrls($chunk);
-                foreach ($chunk as $url) {
-                    $tags->clearTagsForUrl($url);
-                }
-            } catch (\Exception $e) {
-                throw new Exception("Failed to purge all urls: " . $e->getMessage());
-            }
-        }
+        Purge::urls($this->urls, function ($progress) use ($queue) {
+            $this->setProgress($queue, $progress);
+        });
     }
 
     protected function defaultDescription(): ?string
     {
-        return 'Purge static cache';
+        return 'Purge Servd static caches for URLs';
     }
 }
